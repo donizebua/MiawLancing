@@ -1,238 +1,355 @@
-
 #include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
 #include <Wire.h>
-#include <Adafruit_Sensor.h>
-#include <Adafruit_BNO055.h>
+#include <cstring>
 
-// Motor B
-#define BIN1 14
-#define BIN2 27
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
 
-// Motor A
-#define AIN1 26
-#define AIN2 25
+#include "MotorController.h"
+#include "BNO055Controller.h"
+#include "CommandHandler.h"
+#include "DisplayController.h"
+#include "DistanceSensor.h"
 
-#define PWM_FREQ 20000
-#define PWM_RESOLUTION 8
+// ============================================================
+// OBJECTS
+// ============================================================
 
-enum motorType {LEFT, RIGHT};
+MotorController motor;
+BNO055Controller bnoController;
+CommandHandler command(motor);
 
-// BNO055
-#define BNO055_ADDR 0x28
-#define BNO055_INTERVAL_US 10000  // 100 Hz
+DisplayController displayController;
 
-#define BNO055_PITCH_REG 0x1E
+// Sesuaikan dengan pemetaan pin board ESP32.
+#define HCSR04_TRIG_PIN 4
+#define HCSR04_ECHO_PIN 18
 
-Adafruit_BNO055 bno(55, BNO055_ADDR, &Wire);
+DistanceSensor distanceSensor(
+    HCSR04_TRIG_PIN,
+    HCSR04_ECHO_PIN
+);
 
-float pitch = 0.0f;
+WiFiUDP udp;
 
-uint32_t lastBNORead = 0;
+const unsigned int localPort = 4210;
+const char* ssid = "Al-Fatih";
+const char* password = "Al-Fatih";
 
+char packet[256];
 
-void setMotor(motorType motor, int speed)
+// ============================================================
+// SHARED DATA
+// ============================================================
+
+volatile float global_pitch = 0.0f;
+volatile float global_distance = -1.0f;
+
+volatile int global_pwm_left = 0;
+volatile int global_pwm_right = 0;
+
+char global_ip[16];
+
+volatile uint32_t global_imu_interval = 0;
+
+// Critical section untuk shared data
+portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Mutex untuk shared I2C bus
+SemaphoreHandle_t i2cMutex;
+
+// ============================================================
+// TASK 1: BNO055
+// Core 0 | 100 Hz
+// ============================================================
+
+void taskBNO055(void *parameter)
 {
-    int pin1;
-    int pin2;
+    TickType_t lastWake = xTaskGetTickCount();
 
-    if (motor == LEFT) {
-        pin1 = AIN1;
-        pin2 = AIN2;
-    }
-    else if (motor == RIGHT) {
-        pin1 = BIN1;
-        pin2 = BIN2;
-    }
-    else {
-        return;
-    }
+    while (true) {
 
-    speed = constrain(speed, -255, 255);
+        if (xSemaphoreTake(i2cMutex, portMAX_DELAY) == pdTRUE) {
 
-    if (speed > 0) {
-        analogWrite(pin1, speed);
-        analogWrite(pin2, 0);
-    }
-    else if (speed < 0) {
-        analogWrite(pin1, 0);
-        analogWrite(pin2, -speed);
-    }
-    else {
-        analogWrite(pin1, 0);
-        analogWrite(pin2, 0);
-    }
-}
+            bool updated = bnoController.update();
 
-void processCommand(String cmd)
-{
-    cmd.trim();
-    cmd.toUpperCase();
+            if (updated) {
 
-    if (cmd == "HELP") {
-        Serial.println("Available commands:");
-        Serial.println("L220  : Motor LEFT, PWM +220");
-        Serial.println("L-100 : Motor LEFT, PWM -100");
-        Serial.println("R220  : Motor RIGHT, PWM +220");
-        Serial.println("R-100 : Motor RIGHT, PWM -100");
-        Serial.println("L0 / R0 : Stop motor");
-        Serial.println("HELP  : Show commands");
-        return;
-    }
+                float pitch = bnoController.getPitch();
+                uint32_t interval = bnoController.getInterval();
 
-    if (cmd.length() < 2) {
-        Serial.println("Invalid command");
-        return;
-    }
+                portENTER_CRITICAL(&dataMux);
 
-    char motor = cmd[0];
+                global_pitch = pitch;
+                global_imu_interval = interval;
 
-    if (motor != 'L' && motor != 'R') {
-        Serial.println("Unknown motor. Use L or R.");
-        return;
-    }
+                portEXIT_CRITICAL(&dataMux);
 
-        String value = cmd.substring(1);
+                if (command.isImuEchoEnabled()) {
 
-        // Allow optional negative sign
-        int startIndex = (value[0] == '-') ? 1 : 0;
+                    Serial.print("Interval = ");
+                    Serial.println(interval);
 
-        if (value.length() == startIndex) {
-            Serial.println("Invalid PWM value");
-            return;
-        }
-
-        for (unsigned int i = startIndex; i < value.length(); i++) {
-            if (!isDigit(value[i])) {
-                Serial.println("Invalid PWM value");
-                return;
+                    Serial.print("Pitch = ");
+                    Serial.println(pitch);
+                }
             }
+
+            xSemaphoreGive(i2cMutex);
         }
 
-    int pwm = value.toInt();
-
-    if (pwm < -255 || pwm > 255) {
-        Serial.println("PWM range: -255 to 255");
-        return;
+        vTaskDelayUntil(
+            &lastWake,
+            pdMS_TO_TICKS(10)
+        );
     }
-
-    if (motor == 'L') {
-        setMotor(LEFT, pwm);
-    }
-    else {
-        setMotor(RIGHT, pwm);
-    }
-
-    Serial.print("Motor ");
-    Serial.print(motor);
-    Serial.print(" set to PWM: ");
-    Serial.println(pwm);
 }
 
-bool initBNO055()
+// ============================================================
+// TASK 2: HC-SR04
+// Core 0 | 20 Hz
+// ============================================================
+
+void taskDistance(void *parameter)
 {
-    Wire.begin();
-    Wire.setClock(400000);  // I2C 400 kHz
+    TickType_t lastWake = xTaskGetTickCount();
 
-    // IMUPLUS: Accelerometer + Gyroscope
-    if (!bno.begin(OPERATION_MODE_IMUPLUS)) {
-        return false;
+    while (true) {
+
+        float distance = distanceSensor.readDistance();
+
+        portENTER_CRITICAL(&dataMux);
+
+        global_distance = distance;
+
+        portEXIT_CRITICAL(&dataMux);
+
+        vTaskDelayUntil(
+            &lastWake,
+            pdMS_TO_TICKS(50)
+        );
     }
-
-    bno.setExtCrystalUse(true);
-
-    return true;
 }
 
-bool readBNO055Pitch(float &pitchValue)
+// ============================================================
+// TASK 3: OLED
+// Core 0 | 10 Hz
+// ============================================================
+
+void taskDisplay(void *parameter)
 {
-    // Pilih register pitch
-    Wire.beginTransmission(BNO055_ADDR);
-    Wire.write(BNO055_PITCH_REG);
+    TickType_t lastWake = xTaskGetTickCount();
 
-    if (Wire.endTransmission(false) != 0) {
-        return false;
+    while (true) {
+
+        float pitch;
+        float distance;
+        int pwmLeft;
+        int pwmRight;
+        char ip[16];
+
+        // Mengambil snapshot shared data
+        portENTER_CRITICAL(&dataMux);
+
+        pitch = global_pitch;
+        distance = global_distance;
+        pwmLeft = global_pwm_left;
+        pwmRight = global_pwm_right;
+        strncpy(ip, global_ip, sizeof(ip) - 1);
+        ip[sizeof(ip) - 1] = '\0';
+
+        portEXIT_CRITICAL(&dataMux);
+
+        // Proteksi akses I2C
+        if (xSemaphoreTake(i2cMutex, portMAX_DELAY) == pdTRUE) {
+
+            displayController.update(
+                pitch,
+                distance,
+                pwmLeft,
+                pwmRight,
+                ip
+            );
+
+            xSemaphoreGive(i2cMutex);
+        }
+
+        vTaskDelayUntil(
+            &lastWake,
+            pdMS_TO_TICKS(100)
+        );
     }
-
-    // Baca hanya 2 byte
-    if (Wire.requestFrom((uint8_t)BNO055_ADDR, (uint8_t)2) != 2) {
-        return false;
-    }
-
-    uint8_t lsb = Wire.read();
-    uint8_t msb = Wire.read();
-
-    // Gabungkan menjadi signed 16-bit
-    int16_t raw = (int16_t)((msb << 8) | lsb);
-
-    // Resolusi BNO055: 1 derajat = 16 LSB
-    pitchValue = raw / 16.0f;
-
-    return true;
 }
 
-void updateBNO055()
-{
-    uint32_t now = micros();
-
-    if ((uint32_t)(now - lastBNORead) < BNO055_INTERVAL_US) {
-        return;
-    }
-
-    float newPitch = 0.0f;
-
-    if (readBNO055Pitch(newPitch)) {
-        pitch = newPitch;
-    }
-
-    uint32_t interval = now - lastBNORead;
-
-    Serial.print("Interval = ");
-    Serial.println(interval);
-
-    Serial.print("Pitch = ");
-    Serial.println(pitch);
-
-    lastBNORead = now;
-}
+// ============================================================
+// SETUP
+// ============================================================
 
 void setup()
 {
     Serial.begin(115200);
 
-    if (!initBNO055()) {
-        Serial.println("BNO055 tidak terdeteksi!");
-        while (true);
+    // --------------------------------------------------------
+    // MOTOR
+    // --------------------------------------------------------
+
+    motor.begin();
+
+    // --------------------------------------------------------
+    // INITIALIZE MUTEX
+    // --------------------------------------------------------
+
+    i2cMutex = xSemaphoreCreateMutex();
+
+    if (i2cMutex == NULL) {
+        Serial.println("I2C Mutex creation failed!");
+        while (true) {
+            delay(1000);
+        }
     }
 
-    pinMode(AIN1, OUTPUT);
-    pinMode(AIN2, OUTPUT);
-    pinMode(BIN1, OUTPUT);
-    pinMode(BIN2, OUTPUT);
+    // --------------------------------------------------------
+    // WIFI
+    // --------------------------------------------------------
 
-    analogWriteFrequency(AIN1, PWM_FREQ);
-    analogWriteFrequency(AIN2, PWM_FREQ);
-    analogWriteFrequency(BIN1, PWM_FREQ);
-    analogWriteFrequency(BIN2, PWM_FREQ);
+    Serial.print("Connecting to WiFi...");
 
-    analogWriteResolution(AIN1, PWM_RESOLUTION);
-    analogWriteResolution(AIN2, PWM_RESOLUTION);
-    analogWriteResolution(BIN1, PWM_RESOLUTION);
-    analogWriteResolution(BIN2, PWM_RESOLUTION);
+    WiFi.begin(ssid, password);
 
-    setMotor(LEFT, 0);
-    setMotor(RIGHT, 0);
+    while (WiFi.status() != WL_CONNECTED) {
+        delay(500);
+        Serial.print("tick.. ");
+    }
+
+    Serial.println("\nWiFi Connected!");
+
+    String ip = WiFi.localIP().toString();
+
+    ip.toCharArray(global_ip, sizeof(global_ip));
+
+    Serial.print("ESP32 IP: ");
+    Serial.println(global_ip);
+
+    // --------------------------------------------------------
+    // UDP
+    // --------------------------------------------------------
+
+    if (udp.begin(localPort)) {
+        Serial.print("UDP listening on port: ");
+        Serial.println(localPort);
+    } else {
+        Serial.println("UDP initialization failed!");
+    }
+
+    // --------------------------------------------------------
+    // BNO055
+    // --------------------------------------------------------
+
+    if (!bnoController.begin()) {
+        Serial.println("BNO055 tidak terdeteksi!");
+        while (true) {
+            delay(1000);
+        }
+    }
+
+    // --------------------------------------------------------
+    // OLED
+    // --------------------------------------------------------
+
+    if (!displayController.begin()) {
+        Serial.println("OLED initialization failed!");
+        while (true) {
+            delay(1000);
+        }
+    }
+
+    // --------------------------------------------------------
+    // HC-SR04
+    // --------------------------------------------------------
+
+    distanceSensor.begin();
+
+    // --------------------------------------------------------
+    // FREERTOS TASKS
+    // --------------------------------------------------------
+
+    xTaskCreatePinnedToCore(
+        taskBNO055,
+        "BNO055 Task",
+        4096,
+        NULL,
+        3,
+        NULL,
+        0
+    );
+
+    xTaskCreatePinnedToCore(
+        taskDistance,
+        "Distance Task",
+        4096,
+        NULL,
+        1,
+        NULL,
+        0
+    );
+
+    xTaskCreatePinnedToCore(
+        taskDisplay,
+        "Display Task",
+        4096,
+        NULL,
+        1,
+        NULL,
+        0
+    );
 
     Serial.println("TWABR Ready!");
     Serial.println("Type HELP for commands.");
 }
 
+// ============================================================
+// LOOP
+// Core Arduino utama
+// ============================================================
+
 void loop()
 {
-    updateBNO055();
+    // --------------------------------------------------------
+    // UDP RECEIVER
+    // --------------------------------------------------------
+
+    int packetSize = udp.parsePacket();
+
+    if (packetSize > 0) {
+
+        int len = udp.read(
+            packet,
+            sizeof(packet) - 1
+        );
+
+        if (len > 0) {
+
+            packet[len] = '\0';
+
+            Serial.print("Received = ");
+            Serial.println(packet);
+
+            command.processCommand(packet);
+        }
+    }
+
+    // --------------------------------------------------------
+    // SERIAL COMMAND
+    // --------------------------------------------------------
 
     if (Serial.available()) {
+
         String cmd = Serial.readStringUntil('\n');
-        processCommand(cmd);
+
+        command.processCommand(cmd);
     }
 
 }
