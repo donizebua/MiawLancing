@@ -78,12 +78,12 @@ void taskBNO055(void *parameter)
 
             if (updated) {
 
-                float pitch = bnoController.getPitch();
+                float meas_pitch = bnoController.getPitch();
                 uint32_t interval = bnoController.getInterval();
 
                 portENTER_CRITICAL(&dataMux);
 
-                global_pitch = pitch;
+                global_pitch = meas_pitch;
                 global_imu_interval = interval;
 
                 portEXIT_CRITICAL(&dataMux);
@@ -94,7 +94,7 @@ void taskBNO055(void *parameter)
                     Serial.println(interval);
 
                     Serial.print("Pitch = ");
-                    Serial.println(pitch);
+                    Serial.println(meas_pitch);
                 }
             }
 
@@ -119,11 +119,11 @@ void taskDistance(void *parameter)
 
     while (true) {
 
-        float distance = distanceSensor.readDistance();
+        float meas_dist = distanceSensor.readDistance();
 
         portENTER_CRITICAL(&dataMux);
 
-        global_distance = distance;
+        global_distance = meas_dist;
 
         portEXIT_CRITICAL(&dataMux);
 
@@ -145,8 +145,8 @@ void taskDisplay(void *parameter)
 
     while (true) {
 
-        float pitch;
-        float distance;
+        float disp_pitch;
+        float disp_dist;
         int pwmLeft;
         int pwmRight;
         char ip[16];
@@ -154,8 +154,8 @@ void taskDisplay(void *parameter)
         // Mengambil snapshot shared data
         portENTER_CRITICAL(&dataMux);
 
-        pitch = global_pitch;
-        distance = global_distance;
+        disp_pitch = global_pitch;
+        disp_dist = global_distance;
         pwmLeft = global_pwm_left;
         pwmRight = global_pwm_right;
         strncpy(ip, global_ip, sizeof(ip) - 1);
@@ -167,8 +167,8 @@ void taskDisplay(void *parameter)
         if (xSemaphoreTake(i2cMutex, portMAX_DELAY) == pdTRUE) {
 
             displayController.update(
-                pitch,
-                distance,
+                disp_pitch,
+                disp_dist,
                 pwmLeft,
                 pwmRight,
                 ip
@@ -188,9 +188,32 @@ void taskDisplay(void *parameter)
 // SETUP
 // ============================================================
 
+
 void setup()
 {
     Serial.begin(115200);
+
+    // --------------------------------------------------------
+    // OLED INITIALIZATION (CRITICAL)
+    // --------------------------------------------------------
+
+    if (!displayController.begin()) {
+        Serial.println("OLED initialization failed!");
+
+        while (true) {
+            delay(1000);
+        }
+    }
+
+    displayController.update(
+        0.0f,
+        -1.0f,
+        0,
+        0,
+        "STARTING..."
+    );
+
+    Serial.println("OLED initialized!");
 
     // --------------------------------------------------------
     // MOTOR
@@ -199,32 +222,107 @@ void setup()
     motor.begin();
 
     // --------------------------------------------------------
-    // INITIALIZE MUTEX
+    // INITIALIZE I2C MUTEX
     // --------------------------------------------------------
 
     i2cMutex = xSemaphoreCreateMutex();
 
-    if (i2cMutex == NULL) {
+    while (i2cMutex == NULL) {
+
         Serial.println("I2C Mutex creation failed!");
-        while (true) {
-            delay(1000);
+
+        displayController.update(
+            0.0f, -1.0f, 0, 0,
+            "MUTEX ERROR"
+        );
+
+        vTaskDelay(pdMS_TO_TICKS(500));
+
+        i2cMutex = xSemaphoreCreateMutex();
+    }
+
+    Serial.println("I2C Mutex initialized!");
+
+    displayController.update(
+        0.0f, -1.0f, 0, 0,
+        "MUTEX READY"
+    );
+
+    delay(500);
+
+    // --------------------------------------------------------
+    // BNO055
+    // --------------------------------------------------------
+
+    bool bnoReady = false;
+
+    while (!bnoReady) {
+
+        if (xSemaphoreTake(i2cMutex, portMAX_DELAY) == pdTRUE) {
+
+            bnoReady = bnoController.begin();
+
+            xSemaphoreGive(i2cMutex);
+        }
+
+        if (!bnoReady) {
+
+            Serial.println("BNO055 tidak terdeteksi!");
+
+            displayController.update(
+                0.0f, -1.0f, 0, 0,
+                "BNO055 ERROR"
+            );
+
+            vTaskDelay(pdMS_TO_TICKS(1000));
         }
     }
+
+    Serial.println("BNO055 initialized!");
+
+    displayController.update(
+        0.0f, -1.0f, 0, 0,
+        "BNO055 READY"
+    );
+
+    delay(500);
+
+    // --------------------------------------------------------
+    // HC-SR04
+    // --------------------------------------------------------
+
+    distanceSensor.begin();
+
+    Serial.println("HC-SR04 initialized!");
+
+    displayController.update(
+        0.0f, -1.0f, 0, 0,
+        "HCSR04 READY"
+    );
+
+    delay(500);
 
     // --------------------------------------------------------
     // WIFI
     // --------------------------------------------------------
 
-    Serial.print("Connecting to WiFi...");
+    Serial.println("Connecting to WiFi...");
+
+    displayController.update(
+        0.0f, -1.0f, 0, 0,
+        "WIFI CONNECTING"
+    );
 
     WiFi.begin(ssid, password);
 
     while (WiFi.status() != WL_CONNECTED) {
-        delay(500);
-        Serial.print("tick.. ");
+
+        Serial.println("Waiting for WiFi...");
+
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
 
-    Serial.println("\nWiFi Connected!");
+    Serial.println("WiFi Connected!");
 
     String ip = WiFi.localIP().toString();
 
@@ -233,44 +331,38 @@ void setup()
     Serial.print("ESP32 IP: ");
     Serial.println(global_ip);
 
+    displayController.update(
+        0.0f, -1.0f, 0, 0,
+        "WIFI CONNECTED"
+    );
+
+    delay(500);
+
     // --------------------------------------------------------
     // UDP
     // --------------------------------------------------------
 
     if (udp.begin(localPort)) {
+
         Serial.print("UDP listening on port: ");
         Serial.println(localPort);
+
+        displayController.update(
+            0.0f, -1.0f, 0, 0,
+            "UDP READY"
+        );
+
     } else {
+
         Serial.println("UDP initialization failed!");
+
+        displayController.update(
+            0.0f, -1.0f, 0, 0,
+            "UDP ERROR"
+        );
     }
 
-    // --------------------------------------------------------
-    // BNO055
-    // --------------------------------------------------------
-
-    if (!bnoController.begin()) {
-        Serial.println("BNO055 tidak terdeteksi!");
-        while (true) {
-            delay(1000);
-        }
-    }
-
-    // --------------------------------------------------------
-    // OLED
-    // --------------------------------------------------------
-
-    if (!displayController.begin()) {
-        Serial.println("OLED initialization failed!");
-        while (true) {
-            delay(1000);
-        }
-    }
-
-    // --------------------------------------------------------
-    // HC-SR04
-    // --------------------------------------------------------
-
-    distanceSensor.begin();
+    delay(500);
 
     // --------------------------------------------------------
     // FREERTOS TASKS
@@ -309,6 +401,7 @@ void setup()
     Serial.println("TWABR Ready!");
     Serial.println("Type HELP for commands.");
 }
+
 
 // ============================================================
 // LOOP

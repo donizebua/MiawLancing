@@ -47,21 +47,22 @@ bool BNO055Controller::update()
 {
     uint32_t now = micros();
 
-    if ((uint32_t)(now - lastBNORead) < BNO055_INTERVAL_US) {
-        return false;
+    if ((uint32_t)(now - lastBNORead) >= BNO055_INTERVAL_US) {
+
+        interval = now - lastBNORead;
+
+        float newPitch;
+
+        if (readPitch(newPitch)) {
+            pitch = newPitch;
+        }
+
+        lastBNORead = now;
+
+        return true;
     }
 
-    interval = now - lastBNORead;
-
-    float newPitch;
-
-    if (readPitch(newPitch)) {
-        pitch = newPitch;
-    }
-
-    lastBNORead = now;
-
-    return true;
+    return false;
 }
 
 float BNO055Controller::getPitch() const
