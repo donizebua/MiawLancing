@@ -19,6 +19,8 @@ public:
         float distance,
         int pwmLeft,
         int pwmRight,
+        float rpmRight,
+        float rpmLeft,
         char ip[16]
     );
 

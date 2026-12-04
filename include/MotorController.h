@@ -13,6 +13,10 @@ public:
     void begin();
     void setMotor(MotorType motor, int speed);
 
+    void walk(int leftPWM);
+
+    void setWalkSigned(int pwm);
+
 private:
     static constexpr int BIN1 = 14;
     static constexpr int BIN2 = 27;
@@ -21,6 +25,8 @@ private:
 
     static constexpr int PWM_FREQ = 20000;
     static constexpr int PWM_RESOLUTION = 8;
+
+    int calculateRightPWM(int a);
 };
 
 #endif

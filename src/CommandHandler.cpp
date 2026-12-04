@@ -21,6 +21,7 @@ void CommandHandler::printHelp()
     Serial.println("IMUE : Enable continuous IMU reading");
     Serial.println("IMUD : Disable continuous IMU reading");
     Serial.println("HELP  : Show commands");
+    Serial.println("WALK 170 : Set LEFT and RIGHT PWM automatically");
 }
 
 void CommandHandler::processCommand(String cmd)
@@ -47,6 +48,48 @@ void CommandHandler::processCommand(String cmd)
 
     if (cmd.length() < 2) {
         Serial.println("Invalid command");
+        return;
+    }
+
+    // ========================================================
+    // WALK COMMAND
+    // ========================================================
+
+    if (cmd.startsWith("WALK ")) {
+
+        String value = cmd.substring(5);
+        value.trim();
+
+        if (value.length() == 0) {
+            Serial.println("Invalid WALK PWM");
+            return;
+        }
+
+        for (unsigned int i = 0; i < value.length(); i++) {
+            if (!isDigit(value[i])) {
+                Serial.println("Invalid WALK PWM");
+                return;
+            }
+        }
+
+        int pwm = value.toInt();
+
+        if (pwm < 0 || pwm > 255) {
+            Serial.println("PWM range: 0 to 255");
+            return;
+        }
+
+        motor.walk(pwm);
+
+        int rightPWM = roundf(0.8654f * pwm + 8.066f);
+
+        portENTER_CRITICAL(&dataMux);
+
+        global_pwm_left = pwm;
+        global_pwm_right = constrain(rightPWM, 0, 255);
+
+        portEXIT_CRITICAL(&dataMux);
+
         return;
     }
 

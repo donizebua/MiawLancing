@@ -33,6 +33,8 @@ void DisplayController::update(
     float distance,
     int pwmLeft,
     int pwmRight,
+    float rpmRight,
+    float rpmLeft,
     char ip[16]
 ) {
     display.clearDisplay();
@@ -58,13 +60,21 @@ void DisplayController::update(
         display.println(" cm");
     }
 
-    display.setCursor(0, 39);
-    display.print("PWM   L: ");
-    display.println(pwmLeft);
+    // display.setCursor(0, 39);
+    // display.print("PWM   L: ");
+    // display.println(pwmLeft);
 
-    display.setCursor(88, 39);
+    // display.setCursor(88, 39);
+    // display.print("R: ");
+    // display.println(pwmRight);
+
+    display.setCursor(0, 39);
+    display.print("RPM  L: ");
+    display.println(rpmLeft);
+
+    display.setCursor(80, 39);
     display.print("R: ");
-    display.println(pwmRight);
+    display.println(rpmRight);
 
     // IP - Baris bawah
     display.setCursor(0, 53);
