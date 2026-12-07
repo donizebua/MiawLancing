@@ -1,7 +1,7 @@
 import socket
 
 # Konfigurasi ESP32
-ESP32_IP = "192.168.100.195"  # Ganti sesuai IP ESP32
+ESP32_IP = "10.132.133.252"  # Ganti sesuai IP ESP32
 ESP32_PORT = 4210
 
 # Membuat UDP socket

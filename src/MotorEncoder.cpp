@@ -1,17 +1,46 @@
-
+// MotorEncoder.cpp
 #include "MotorEncoder.h"
 
-// Pointer menuju objek encoder
 MotorEncoder* MotorEncoder::instance = nullptr;
 
-MotorEncoder::MotorEncoder(
-    uint8_t A_r, uint8_t B_r,
-    uint8_t A_l, uint8_t B_l
-) {
-    this->A_r = A_r;
-    this->B_r = B_r;
-    this->A_l = A_l;
-    this->B_l = B_l;
+namespace {
+
+constexpr float ENC_COUNTS_PER_REV = 1655.0f;
+
+struct RpmState {
+    long lastCount = 0;
+    unsigned long lastTime = 0;
+};
+
+RpmState rightState;
+RpmState leftState;
+
+float calcRPM(RpmState &s, long count)
+{
+    unsigned long now = millis();
+
+    // Panggilan pertama hanya menyimpan titik awal
+    if (s.lastTime == 0) {
+        s.lastTime = now;
+        s.lastCount = count;
+        return 0.0f;
+    }
+
+    float dt = (now - s.lastTime) / 1000.0f;
+    if (dt <= 0.0f) return 0.0f;
+
+    float rpm = ((count - s.lastCount) / ENC_COUNTS_PER_REV) * (60.0f / dt);
+
+    s.lastCount = count;
+    s.lastTime = now;
+    return rpm;
+}
+
+} // namespace
+
+MotorEncoder::MotorEncoder(uint8_t A_r, uint8_t B_r, uint8_t A_l, uint8_t B_l)
+    : A_r(A_r), B_r(B_r), A_l(A_l), B_l(B_l)
+{
 }
 
 void MotorEncoder::begin()
@@ -21,118 +50,49 @@ void MotorEncoder::begin()
     pinMode(A_r, INPUT_PULLUP);
     pinMode(B_r, INPUT_PULLUP);
 
-    // GPIO 34 dan 35 tidak memiliki internal pull-up
+    // GPIO 34 dan 35 tidak punya internal pull-up
     pinMode(A_l, INPUT);
     pinMode(B_l, INPUT);
 
-    attachInterrupt(
-        digitalPinToInterrupt(A_r),
-        rightEncoderISR,
-        CHANGE
-    );
-
-    attachInterrupt(
-        digitalPinToInterrupt(A_l),
-        leftEncoderISR,
-        CHANGE
-    );
+    attachInterrupt(digitalPinToInterrupt(A_r), rightEncoderISR, CHANGE);
+    attachInterrupt(digitalPinToInterrupt(A_l), leftEncoderISR, CHANGE);
 }
 
-// ISR encoder kanan
 void IRAM_ATTR MotorEncoder::rightEncoderISR()
 {
-    MotorEncoder* obj = instance;
+    MotorEncoder* o = instance;
+    int step = (digitalRead(o->A_r) == digitalRead(o->B_r)) ? 1 : -1;
 
-    if (digitalRead(obj->A_r) == digitalRead(obj->B_r)) {
-        portENTER_CRITICAL_ISR(&obj->encoderMux);
-        obj->rightCount++;
-        portEXIT_CRITICAL_ISR(&obj->encoderMux);
-    } else {
-        portENTER_CRITICAL_ISR(&obj->encoderMux);
-        obj->rightCount--;
-        portEXIT_CRITICAL_ISR(&obj->encoderMux);
-    }
+    portENTER_CRITICAL_ISR(&o->encoderMux);
+    o->rightCount += step;
+    portEXIT_CRITICAL_ISR(&o->encoderMux);
 }
 
-// ISR encoder kiri
 void IRAM_ATTR MotorEncoder::leftEncoderISR()
 {
-    MotorEncoder* obj = instance;
+    MotorEncoder* o = instance;
+    int step = (digitalRead(o->A_l) == digitalRead(o->B_l)) ? 1 : -1;
 
-    if (digitalRead(obj->A_l) == digitalRead(obj->B_l)) {
-        portENTER_CRITICAL_ISR(&obj->encoderMux);
-        obj->leftCount++;
-        portEXIT_CRITICAL_ISR(&obj->encoderMux);
-    } else {
-        portENTER_CRITICAL_ISR(&obj->encoderMux);
-        obj->leftCount--;
-        portEXIT_CRITICAL_ISR(&obj->encoderMux);
-    }
+    portENTER_CRITICAL_ISR(&o->encoderMux);
+    o->leftCount += step;
+    portEXIT_CRITICAL_ISR(&o->encoderMux);
 }
 
-// Getter kanan
 long MotorEncoder::getRightCount()
 {
-    long count;
-
     portENTER_CRITICAL(&encoderMux);
-    count = rightCount;
+    long c = rightCount;
     portEXIT_CRITICAL(&encoderMux);
-
-    return count;
+    return c;
 }
 
-// Getter kiri
 long MotorEncoder::getLeftCount()
 {
-    long count;
-
     portENTER_CRITICAL(&encoderMux);
-    count = leftCount;
+    long c = leftCount;
     portEXIT_CRITICAL(&encoderMux);
-
-    return count;
+    return c;
 }
 
-
-float MotorEncoder::getRightRPM()
-{
-    static long lastCount = 0;
-    static unsigned long lastTime = 0;
-
-    unsigned long now = millis();
-
-    long currentCount = getRightCount();
-
-    float dt = (now - lastTime) / 1000.0f;
-
-    if (dt <= 0) return 0;
-
-    float rpm = ((currentCount - lastCount) / 1655.0f) * (60.0f / dt);
-
-    lastCount = currentCount;
-    lastTime = now;
-
-    return rpm;
-}
-
-float MotorEncoder::getLeftRPM()
-{
-    static long lastCount = 0;
-    static unsigned long lastTime = 0;
-
-    unsigned long now = millis();
-
-    long currentCount = getLeftCount();
-
-    float dt = (now - lastTime) / 1000.0f;
-
-    if (dt <= 0) return 0;
-
-    float rpm = ((currentCount - lastCount) / 1655.0f) * (60.0f / dt);
-
-    lastCount = currentCount;
-    lastTime = now;
-
-    return rpm;
-}
+float MotorEncoder::getRightRPM() { return calcRPM(rightState, getRightCount()); }
+float MotorEncoder::getLeftRPM()  { return calcRPM(leftState, getLeftCount()); }

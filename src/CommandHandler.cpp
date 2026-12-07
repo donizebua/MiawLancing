@@ -1,9 +1,10 @@
-
+// CommandHandler.cpp
 #include "CommandHandler.h"
+#include "DisplayController.h"
+extern DisplayController displayController;
 
-extern volatile int global_pwm_left;
-extern volatile int global_pwm_right;
-extern portMUX_TYPE dataMux;
+// Didefinisikan di twabr.cpp
+extern volatile bool balancingEnabled;
 
 CommandHandler::CommandHandler(MotorController &motorController)
     : motor(motorController)
@@ -12,16 +13,15 @@ CommandHandler::CommandHandler(MotorController &motorController)
 
 void CommandHandler::printHelp()
 {
-    Serial.println("Available commands:");
-    Serial.println("L220  : Motor LEFT, PWM +220");
-    Serial.println("L-100 : Motor LEFT, PWM -100");
-    Serial.println("R220  : Motor RIGHT, PWM +220");
-    Serial.println("R-100 : Motor RIGHT, PWM -100");
-    Serial.println("L0 / R0 : Stop motor");
-    Serial.println("IMUE : Enable continuous IMU reading");
-    Serial.println("IMUD : Disable continuous IMU reading");
-    Serial.println("HELP  : Show commands");
-    Serial.println("WALK 170 : Set LEFT and RIGHT PWM automatically");
+    Serial.println("Commands:");
+    Serial.println("ON      : Aktifkan kontrol balancing");
+    Serial.println("OFF     : Matikan balancing (motor berhenti)");
+    Serial.println("L<pwm>  : Tes motor kiri, -255..255 (hanya saat OFF)");
+    Serial.println("R<pwm>  : Tes motor kanan, -255..255 (hanya saat OFF)");
+    Serial.println("HELP    : Tampilkan perintah");
+    Serial.println("NEXT    : Halaman OLED berikutnya");
+    Serial.println("PAGE <n> : Pilih halaman OLED");
+
 }
 
 void CommandHandler::processCommand(String cmd)
@@ -34,115 +34,68 @@ void CommandHandler::processCommand(String cmd)
         return;
     }
 
-    if (cmd == "IMUE") {
-        imuEchoEnabled = true;
-        Serial.println("IMU Echo Enabled");
+    if (cmd == "ON") {
+        balancingEnabled = true;
+        Serial.println("Balancing ON");
         return;
     }
 
-    if (cmd == "IMUD") {
-        imuEchoEnabled = false;
-        Serial.println("IMU Echo Disabled");
+    if (cmd == "OFF") {
+        balancingEnabled = false;   // task LQR yang mematikan motor
+        Serial.println("Balancing OFF");
         return;
     }
 
-    if (cmd.length() < 2) {
-        Serial.println("Invalid command");
+    if (cmd == "NEXT") {
+        displayController.nextPage();
+        Serial.print("Page ");
+        Serial.println(displayController.getPage() + 1);
         return;
     }
 
-    // ========================================================
-    // WALK COMMAND
-    // ========================================================
+    if (cmd.startsWith("PAGE ")) {
+        int n = cmd.substring(5).toInt();
 
-    if (cmd.startsWith("WALK ")) {
+        if (n >= 1 && n <= displayController.getPageCount()) {
+            displayController.setPage(n - 1);
+            Serial.print("Page ");
+            Serial.println(n);
+        } else {
+            Serial.print("Page range: 1-");
+            Serial.println(displayController.getPageCount());
+        }
+        return;
+    }
 
-        String value = cmd.substring(5);
-        value.trim();
+    if (cmd.length() >= 2 && (cmd[0] == 'L' || cmd[0] == 'R')) {
 
-        if (value.length() == 0) {
-            Serial.println("Invalid WALK PWM");
+        if (balancingEnabled) {
+            Serial.println("Ditolak: kirim OFF dulu");
             return;
         }
 
-        for (unsigned int i = 0; i < value.length(); i++) {
-            if (!isDigit(value[i])) {
-                Serial.println("Invalid WALK PWM");
-                return;
-            }
-        }
+        const char* start = cmd.c_str() + 1;
+        char* end;
+        long pwm = strtol(start, &end, 10);
 
-        int pwm = value.toInt();
-
-        if (pwm < 0 || pwm > 255) {
-            Serial.println("PWM range: 0 to 255");
-            return;
-        }
-
-        motor.walk(pwm);
-
-        int rightPWM = roundf(0.8654f * pwm + 8.066f);
-
-        portENTER_CRITICAL(&dataMux);
-
-        global_pwm_left = pwm;
-        global_pwm_right = constrain(rightPWM, 0, 255);
-
-        portEXIT_CRITICAL(&dataMux);
-
-        return;
-    }
-
-    char motorID = cmd[0];
-
-    if (motorID != 'L' && motorID != 'R') {
-        Serial.println("Unknown motor. Use L or R.");
-        return;
-    }
-
-    String value = cmd.substring(1);
-
-    int startIndex = (value[0] == '-') ? 1 : 0;
-
-    if (value.length() == startIndex) {
-        Serial.println("Invalid PWM value");
-        return;
-    }
-
-    for (unsigned int i = startIndex; i < value.length(); i++) {
-        if (!isDigit(value[i])) {
+        if (end == start || *end != '\0') {
             Serial.println("Invalid PWM value");
             return;
         }
-    }
 
-    int pwm = value.toInt();
+        if (pwm < -255 || pwm > 255) {
+            Serial.println("PWM range: -255 to 255");
+            return;
+        }
 
-    if (pwm < -255 || pwm > 255) {
-        Serial.println("PWM range: -255 to 255");
+        motor.setMotor(cmd[0] == 'L' ? LEFT : RIGHT, (int)pwm);
+
+        Serial.print("Motor ");
+        Serial.print(cmd[0]);
+        Serial.print(" PWM: ");
+        Serial.println(pwm);
         return;
     }
 
-    if (motorID == 'L') {
-        motor.setMotor(LEFT, pwm);
-    }
-    else {
-        motor.setMotor(RIGHT, pwm);
-    }
-
-    portENTER_CRITICAL(&dataMux);
-
-    if (motorID == 'L') {
-        global_pwm_left = pwm;
-    }
-    else {
-        global_pwm_right = pwm;
-    }
-
-    portEXIT_CRITICAL(&dataMux);
-
-    Serial.print("Motor ");
-    Serial.print(motorID);
-    Serial.print(" set to PWM: ");
-    Serial.println(pwm);
+    Serial.println("Unknown command");
 }

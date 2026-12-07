@@ -1,3 +1,4 @@
+// twabr.cpp
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
@@ -12,41 +13,85 @@
 #include "BNO055Controller.h"
 #include "CommandHandler.h"
 #include "DisplayController.h"
-#include "DistanceSensor.h"
 #include "MotorEncoder.h"
 
 // ============================================================
-// OBJECTS
+// KONFIGURASI
 // ============================================================
 
-MotorController motor;
-BNO055Controller bnoController;
-CommandHandler command(motor);
-
-DisplayController displayController;
-
-// Sesuaikan dengan pemetaan pin board ESP32.
-#define HCSR04_TRIG_PIN 4
-#define HCSR04_ECHO_PIN 18
 #define ENCODER_A_RIGHT 33
 #define ENCODER_B_RIGHT 32
-#define ENCODER_A_LEFT 34
-#define ENCODER_B_LEFT 35
+#define ENCODER_A_LEFT  34
+#define ENCODER_B_LEFT  35
 
-// Constant
+// constexpr float K[4] = {
+//     -0.11180999771559f,
+//     -0.126618745203101f,
+//     -0.651226906928065f,
+//     -0.0451212280359275f
+// };
+
+// constexpr float K[4] = {
+//     -0.113861670650f,
+//     -0.115143521690f,
+//     -0.558160996170f,
+//     -0.041824150553f
+// };
 
 constexpr float K[4] = {
-    -0.11180999771559,
-    -0.126618745203101,
-    -0.651226906928065,
-    -0.0451212280359275
+    -0.019276937318f,
+    -0.032722244222f,
+    -0.360385664434f,
+    -0.025484799935f
 };
 
-constexpr float WHEEL_RADIUS = 0.03325f;
-constexpr float COUNTS_PER_REV = 1655.0f;
 
-constexpr float TORQUE_NOMINAL = 0.0431492f;
-constexpr float CONTROL_DT = 0.01f;
+constexpr float WHEEL_RADIUS    = 0.03325f;
+constexpr float COUNTS_PER_REV  = 1655.0f;
+constexpr float TORQUE_NOMINAL  = 0.0431492f;
+constexpr float CONTROL_DT      = 0.01f;
+constexpr float MAX_TILT_RAD    = 30.0f * DEG_TO_RAD;   // batas jatuh
+
+// Isi sesuai jaringan Anda (jangan commit ke repo publik)
+const char* WIFI_SSID     = "Al-Fatih";
+const char* WIFI_PASSWORD = "Al-Fatih";
+const unsigned int UDP_PORT = 4210;
+
+// ============================================================
+// OBJEK
+// ============================================================
+
+MotorController   motor;
+BNO055Controller  bnoController;
+CommandHandler    command(motor);
+DisplayController displayController;
+MotorEncoder      encoder(ENCODER_A_RIGHT, ENCODER_B_RIGHT,
+                          ENCODER_A_LEFT,  ENCODER_B_LEFT);
+WiFiUDP           udp;
+bool              udpReady = false;
+
+// ============================================================
+// SHARED DATA
+// ============================================================
+
+volatile bool  balancingEnabled = true;   // diubah lewat perintah ON/OFF
+volatile bool  global_pitch_ready = false;
+volatile float global_pitch = 0.0f;
+volatile float global_rpm_left = 0.0f;
+volatile float global_rpm_right = 0.0f;
+char global_ip[16] = "NO WIFI";
+
+volatile float global_x = 0.0f;
+volatile float global_v = 0.0f;
+volatile float global_pitch_rate = 0.0f;
+volatile float global_u = 0.0f;
+
+portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
+SemaphoreHandle_t i2cMutex;   // BNO055 dan OLED berbagi bus I2C
+
+// ============================================================
+// HELPER
+// ============================================================
 
 float wrapAngle180(float angle)
 {
@@ -57,60 +102,30 @@ float wrapAngle180(float angle)
 
 int torqueToPWM(float torque)
 {
-    float pwm = (torque / TORQUE_NOMINAL) * 255.0f;
-
-    return (int)constrain(pwm, -255.0f, 255.0f);
+    return (int)constrain((torque / TORQUE_NOMINAL) * 255.0f, -255.0f, 255.0f);
 }
 
-DistanceSensor distanceSensor(
-    HCSR04_TRIG_PIN,
-    HCSR04_ECHO_PIN
-);
+void showStatus(const char* msg)
+{
+    Serial.println(msg);
 
-MotorEncoder encoder(
-    ENCODER_A_RIGHT, ENCODER_B_RIGHT,
-    ENCODER_A_LEFT, ENCODER_B_LEFT
-);
+    DisplayData d;
+    strncpy(d.ip, msg, sizeof(d.ip) - 1);
+    displayController.update(d);
+}
 
-WiFiUDP udp;
-
-const unsigned int localPort = 4210;
-const char* ssid = "abadam 4G";
-const char* password = "C3kut9625!";
-
-char packet[256];
-
-// ============================================================
-// SHARED DATA
-// ============================================================
-
-volatile bool global_pitch_ready = false;
-
-float initialCount = 0.0f;
-
-volatile float global_pitch = 0.0f;
-volatile float global_distance = -1.0f;
-
-volatile int global_pwm_left = 0;
-volatile int global_pwm_right = 0;
-
-volatile float global_rpm_left = 0;
-
-volatile float global_rpm_right = 0;
-
-char global_ip[16];
-
-volatile uint32_t global_imu_interval = 0;
-
-// Critical section untuk shared data
-portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
-
-// Mutex untuk shared I2C bus
-SemaphoreHandle_t i2cMutex;
+void publishLqrState(float x, float v, float pitchRate, float u)
+{
+    portENTER_CRITICAL(&dataMux);
+    global_x = x;
+    global_v = v;
+    global_pitch_rate = pitchRate;
+    global_u = u;
+    portEXIT_CRITICAL(&dataMux);
+}
 
 // ============================================================
-// TASK 1: BNO055
-// Core 0 | 100 Hz
+// TASK BNO055 | Core 0 | 100 Hz
 // ============================================================
 
 void taskBNO055(void *parameter)
@@ -118,73 +133,27 @@ void taskBNO055(void *parameter)
     TickType_t lastWake = xTaskGetTickCount();
 
     while (true) {
+        float pitch;
+        bool ok = false;
 
         if (xSemaphoreTake(i2cMutex, portMAX_DELAY) == pdTRUE) {
-
-            bool updated = bnoController.update();
-
-            if (updated) {
-
-                float meas_pitch = bnoController.getPitch();
-                uint32_t interval = bnoController.getInterval();
-
-                portENTER_CRITICAL(&dataMux);
-
-                global_pitch = meas_pitch;
-                global_imu_interval = interval;
-                global_pitch_ready = true;
-
-                portEXIT_CRITICAL(&dataMux);
-
-                if (command.isImuEchoEnabled()) {
-
-                    Serial.print("Interval = ");
-                    Serial.println(interval);
-
-                    Serial.print("Pitch = ");
-                    Serial.println(meas_pitch);
-                }
-            }
-
+            ok = bnoController.readPitch(pitch);
             xSemaphoreGive(i2cMutex);
         }
 
-        vTaskDelayUntil(
-            &lastWake,
-            pdMS_TO_TICKS(10)
-        );
+        if (ok) {
+            portENTER_CRITICAL(&dataMux);
+            global_pitch = pitch;
+            global_pitch_ready = true;
+            portEXIT_CRITICAL(&dataMux);
+        }
+
+        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(10));
     }
 }
 
 // ============================================================
-// TASK 2: HC-SR04
-// Core 0 | 20 Hz
-// ============================================================
-
-void taskDistance(void *parameter)
-{
-    TickType_t lastWake = xTaskGetTickCount();
-
-    while (true) {
-
-        float meas_dist = distanceSensor.readDistance();
-
-        portENTER_CRITICAL(&dataMux);
-
-        global_distance = meas_dist;
-
-        portEXIT_CRITICAL(&dataMux);
-
-        vTaskDelayUntil(
-            &lastWake,
-            pdMS_TO_TICKS(50)
-        );
-    }
-}
-
-// ============================================================
-// TASK 3: OLED
-// Core 0 | 10 Hz
+// TASK OLED | Core 0 | 10 Hz
 // ============================================================
 
 void taskDisplay(void *parameter)
@@ -192,209 +161,121 @@ void taskDisplay(void *parameter)
     TickType_t lastWake = xTaskGetTickCount();
 
     while (true) {
+        DisplayData data;
+        float rawPitch;
 
-        float disp_pitch;
-        float disp_dist;
-        int pwmLeft;
-        int pwmRight;
-        float rpmRight;
-        float rpmLeft;
-        char ip[16];
-
-        // Mengambil snapshot shared data
         portENTER_CRITICAL(&dataMux);
-
-        disp_pitch = global_pitch;
-        disp_dist = global_distance;
-        pwmLeft = global_pwm_left;
-        pwmRight = global_pwm_right;
-        rpmRight = global_rpm_right;
-        rpmLeft = global_rpm_left;
-        strncpy(ip, global_ip, sizeof(ip) - 1);
-        ip[sizeof(ip) - 1] = '\0';
-
+        rawPitch       = global_pitch;
+        data.position  = global_x;
+        data.velocity  = global_v;
+        data.pitchRate = global_pitch_rate;
+        data.u         = global_u;
+        data.rpmLeft   = global_rpm_left;
+        data.rpmRight  = global_rpm_right;
+        strncpy(data.ip, global_ip, sizeof(data.ip) - 1);
+        data.ip[sizeof(data.ip) - 1] = '\0';
         portEXIT_CRITICAL(&dataMux);
 
-        // Proteksi akses I2C
+        data.pitch    = wrapAngle180(rawPitch - 180.0f);   // 0 = tegak
+        data.pwmLeft  = motor.getLeftPWM();
+        data.pwmRight = motor.getRightPWM();
+
         if (xSemaphoreTake(i2cMutex, portMAX_DELAY) == pdTRUE) {
-
-            displayController.update(
-                disp_pitch,
-                disp_dist,
-                pwmLeft,
-                pwmRight,
-                rpmRight,
-                rpmLeft,
-                ip
-            );
-
+            displayController.update(data);
             xSemaphoreGive(i2cMutex);
         }
 
-        vTaskDelayUntil(
-            &lastWake,
-            pdMS_TO_TICKS(100)
-        );
+        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(100));
     }
 }
 
 // ============================================================
-// TASK 4: LQR CONTROLLER
-// Core 1 | 100 Hz
+// TASK LQR | Core 1 | 100 Hz
+// u[k] = -K x[k], x = [posisi, kecepatan, pitch, pitchRate]
 // ============================================================
 
 void taskLQR(void *parameter)
 {
-    TickType_t lastWake = xTaskGetTickCount();
-
-    float previousPosition = 0.0f;
-    float previousPitch = 0.0f;
-
-    bool initialized = false;
-
     constexpr float DISTANCE_PER_COUNT =
         (2.0f * PI * WHEEL_RADIUS) / COUNTS_PER_REV;
 
+    TickType_t lastWake = xTaskGetTickCount();
+
+    bool  initialized = false;
+    bool  motorActive = false;
+    float positionOffset = 0.0f;
+    float previousPosition = 0.0f;
+    float previousPitch = 0.0f;
+
     while (true) {
 
-        // ----------------------------------------------------
-        // WAIT FOR FIRST VALID IMU READING
-        // ----------------------------------------------------
+        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(10));
 
+        // Balancing dimatikan: lepas kendali motor (agar tes L/R bisa jalan)
+        if (!balancingEnabled) {
+            if (motorActive) {
+                motor.setWalkSigned(0);
+                motorActive = false;
+            }
+            initialized = false;
+            continue;
+        }
+        motorActive = true;
+
+        // Tunggu pembacaan IMU pertama
         float pitchDeg;
         bool pitchReady;
 
         portENTER_CRITICAL(&dataMux);
-
         pitchDeg = global_pitch;
         pitchReady = global_pitch_ready;
-
         portEXIT_CRITICAL(&dataMux);
 
         if (!pitchReady) {
-
             motor.setWalkSigned(0);
-
-            vTaskDelayUntil(
-                &lastWake,
-                pdMS_TO_TICKS(10)
-            );
-
             continue;
         }
 
-        // ----------------------------------------------------
-        // ENCODER POSITION (RIGHT ENCODER ONLY)
-        // ----------------------------------------------------
-
+        float pitch = wrapAngle180(pitchDeg - 180.0f) * DEG_TO_RAD;
         float count = (float)encoder.getRightCount();
 
-        float position = (count - initialCount)
-                       * DISTANCE_PER_COUNT;
-
-        // ----------------------------------------------------
-        // PITCH
-        // ----------------------------------------------------
-
-        float pitch = wrapAngle180(pitchDeg - 180.0f)
-                    * DEG_TO_RAD;
-
-        // ----------------------------------------------------
-        // INITIALIZE PREVIOUS STATE
-        // ----------------------------------------------------
-
-        if (!initialized) {
-
-            previousPosition = position;
-            previousPitch = pitch;
-
-            initialized = true;
-
+        // Robot jatuh: matikan motor, mulai ulang saat sudah tegak
+        if (fabsf(pitch) > MAX_TILT_RAD) {
             motor.setWalkSigned(0);
-
-            vTaskDelayUntil(
-                &lastWake,
-                pdMS_TO_TICKS(10)
-            );
-
+            initialized = false;
             continue;
         }
 
-        // ----------------------------------------------------
-        // STATE ESTIMATION
-        // ----------------------------------------------------
+        // Inisialisasi state (posisi 0 = titik saat mulai seimbang)
+        if (!initialized) {
+            positionOffset = count;
+            previousPosition = 0.0f;
+            previousPitch = pitch;
+            initialized = true;
+            motor.setWalkSigned(0);
+            continue;
+        }
 
-        float velocity = (position - previousPosition)
-                       / CONTROL_DT;
+        // Estimasi state (beda hingga)
+        float position = (count - positionOffset) * DISTANCE_PER_COUNT;
+        float velocity = (position - previousPosition) / CONTROL_DT;
 
-        float pitchDifference = wrapAngle180(
-            (pitch - previousPitch) * RAD_TO_DEG
-        );
+        float pitchRate =
+            wrapAngle180((pitch - previousPitch) * RAD_TO_DEG)
+            * DEG_TO_RAD / CONTROL_DT;
 
-        float pitchRate = pitchDifference
-                        * DEG_TO_RAD
-                        / CONTROL_DT;
-
-        // ----------------------------------------------------
-        // DISCRETE LQR
-        // u[k] = -Kx[k]
-        // ----------------------------------------------------
-
+        // LQR diskrit
         float u = -(K[0] * position
                   + K[1] * velocity
                   + K[2] * pitch
                   + K[3] * pitchRate);
 
-        // ----------------------------------------------------
-        // TORQUE TO PWM
-        // ----------------------------------------------------
+        motor.setWalkSigned(torqueToPWM(u));
 
-        int pwm = torqueToPWM(u);
-
-        // ----------------------------------------------------
-        // MOTOR OUTPUT WITH WALK COMPENSATION
-        // ----------------------------------------------------
-
-        motor.setWalkSigned(pwm);
-
-        // ----------------------------------------------------
-        // UPDATE DISPLAY DATA
-        // ----------------------------------------------------
-
-        int direction = (pwm > 0) ? 1 : (pwm < 0 ? -1 : 0);
-
-        int magnitude = abs(pwm);
-
-        int rightPWM = (magnitude == 0)
-                     ? 0
-                     : constrain(
-                           (int)roundf(0.8654f * magnitude + 8.066f),
-                           0,
-                           255
-                       );
-
-        portENTER_CRITICAL(&dataMux);
-
-        global_pwm_left = pwm;
-        global_pwm_right = direction * rightPWM;
-
-        portEXIT_CRITICAL(&dataMux);
-
-        // ----------------------------------------------------
-        // UPDATE PREVIOUS STATE
-        // ----------------------------------------------------
+        publishLqrState(position, velocity, pitchRate, u);
 
         previousPosition = position;
         previousPitch = pitch;
-
-        // ----------------------------------------------------
-        // 10 ms PERIODIC EXECUTION
-        // ----------------------------------------------------
-
-        vTaskDelayUntil(
-            &lastWake,
-            pdMS_TO_TICKS(10)
-        );
     }
 }
 
@@ -402,313 +283,89 @@ void taskLQR(void *parameter)
 // SETUP
 // ============================================================
 
-
 void setup()
 {
     Serial.begin(115200);
-
-    // --------------------------------------------------------
-    // OLED INITIALIZATION (CRITICAL)
-    // --------------------------------------------------------
+    Serial.setTimeout(20);
 
     if (!displayController.begin()) {
         Serial.println("OLED initialization failed!");
-
-        while (true) {
-            delay(1000);
-        }
+        while (true) delay(1000);
     }
-
-    displayController.update(
-        0.0f,
-        -1.0f,
-        0,
-        0,
-        0,
-        0,
-        "STARTING..."
-    );
-
-    Serial.println("OLED initialized!");
-
-    // --------------------------------------------------------
-    // MOTOR
-    // --------------------------------------------------------
+    showStatus("STARTING...");
 
     motor.begin();
-
-
-    // --------------------------------------------------------
-    // ENCODER
-    // --------------------------------------------------------
-
     encoder.begin();
-    initialCount = (float)encoder.getRightCount();
-
-    // --------------------------------------------------------
-    // INITIALIZE I2C MUTEX
-    // --------------------------------------------------------
 
     i2cMutex = xSemaphoreCreateMutex();
-
-    while (i2cMutex == NULL) {
-
-        Serial.println("I2C Mutex creation failed!");
-
-        displayController.update(
-            0.0f, -1.0f, 0, 0, 0, 0,
-            "MUTEX ERROR"
-        );
-
-        vTaskDelay(pdMS_TO_TICKS(500));
-
-        i2cMutex = xSemaphoreCreateMutex();
+    if (i2cMutex == NULL) {
+        showStatus("MUTEX ERROR");
+        while (true) delay(1000);
     }
 
-    Serial.println("I2C Mutex initialized!");
+    // BNO055 (ulangi sampai terdeteksi)
+    while (!bnoController.begin()) {
+        showStatus("BNO055 ERROR");
+        delay(1000);
+    }
+    showStatus("BNO055 READY");
 
-    displayController.update(
-        0.0f, -1.0f, 0, 0, 0, 0,
-        "MUTEX READY"
-    );
+    // WiFi + UDP (timeout 10 detik; robot tetap bisa seimbang tanpa WiFi)
+    showStatus("WIFI CONNECTING");
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
-    delay(500);
-
-    // --------------------------------------------------------
-    // BNO055
-    // --------------------------------------------------------
-
-    bool bnoReady = false;
-
-    while (!bnoReady) {
-
-        if (xSemaphoreTake(i2cMutex, portMAX_DELAY) == pdTRUE) {
-
-            bnoReady = bnoController.begin();
-
-            xSemaphoreGive(i2cMutex);
-        }
-
-        if (!bnoReady) {
-
-            Serial.println("BNO055 tidak terdeteksi!");
-
-            displayController.update(
-                0.0f, -1.0f, 0, 0, 0, 0,
-                "BNO055 ERROR"
-            );
-
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) {
+        delay(250);
     }
 
-    Serial.println("BNO055 initialized!");
-
-    displayController.update(
-        0.0f, -1.0f, 0, 0, 0, 0,
-        "BNO055 READY"
-    );
-
-    delay(500);
-
-    // --------------------------------------------------------
-    // HC-SR04
-    // --------------------------------------------------------
-
-    distanceSensor.begin();
-
-    Serial.println("HC-SR04 initialized!");
-
-    displayController.update(
-        0.0f, -1.0f, 0, 0, 0, 0,
-        "HCSR04 READY"
-    );
-
-    delay(500);
-
-    // --------------------------------------------------------
-    // WIFI
-    // --------------------------------------------------------
-
-    Serial.println("Connecting to WiFi...");
-
-    displayController.update(
-        0.0f, -1.0f, 0, 0, 0, 0,
-        "WIFI CONNECTING"
-    );
-
-    WiFi.begin(ssid, password);
-
-    while (WiFi.status() != WL_CONNECTED) {
-
-        Serial.println("Waiting for WiFi...");
-
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
-
-    Serial.println("WiFi Connected!");
-
-    String ip = WiFi.localIP().toString();
-
-    ip.toCharArray(global_ip, sizeof(global_ip));
-
-    Serial.print("ESP32 IP: ");
-    Serial.println(global_ip);
-
-    displayController.update(
-        0.0f, -1.0f, 0, 0, 0, 0,
-        "WIFI CONNECTED"
-    );
-
-    delay(500);
-
-    // --------------------------------------------------------
-    // UDP
-    // --------------------------------------------------------
-
-    if (udp.begin(localPort)) {
-
-        Serial.print("UDP listening on port: ");
-        Serial.println(localPort);
-
-        displayController.update(
-            0.0f, -1.0f, 0, 0, 0, 0,
-            "UDP READY"
-        );
-
+    if (WiFi.status() == WL_CONNECTED) {
+        WiFi.localIP().toString().toCharArray(global_ip, sizeof(global_ip));
+        udpReady = udp.begin(UDP_PORT);
+        Serial.print("ESP32 IP: ");
+        Serial.println(global_ip);
     } else {
-
-        Serial.println("UDP initialization failed!");
-
-        displayController.update(
-            0.0f, -1.0f, 0, 0, 0, 0,
-            "UDP ERROR"
-        );
+        Serial.println("WiFi gagal, lanjut tanpa UDP");
     }
 
-    delay(500);
+    xTaskCreatePinnedToCore(taskBNO055, "BNO055", 4096, NULL, 3, NULL, 0);
+    xTaskCreatePinnedToCore(taskDisplay, "Display", 4096, NULL, 1, NULL, 0);
+    xTaskCreatePinnedToCore(taskLQR, "LQR", 4096, NULL, 4, NULL, 1);
 
-    // --------------------------------------------------------
-    // FREERTOS TASKS
-    // --------------------------------------------------------
-
-    xTaskCreatePinnedToCore(
-        taskBNO055,
-        "BNO055 Task",
-        4096,
-        NULL,
-        3,
-        NULL,
-        0
-    );
-
-    xTaskCreatePinnedToCore(
-        taskDistance,
-        "Distance Task",
-        4096,
-        NULL,
-        1,
-        NULL,
-        0
-    );
-
-    xTaskCreatePinnedToCore(
-        taskDisplay,
-        "Display Task",
-        4096,
-        NULL,
-        1,
-        NULL,
-        0
-    );
-
-    xTaskCreatePinnedToCore(
-        taskLQR,
-        "LQR Task",
-        4096,
-        NULL,
-        4,
-        NULL,
-        1
-    );
-
-    Serial.println("TWABR Ready!");
-    Serial.println("Type HELP for commands.");
+    Serial.println("TWABR Ready! Type HELP for commands.");
 }
 
-
 // ============================================================
-// LOOP
-// Core Arduino utama
+// LOOP: RPM (untuk OLED), UDP, Serial
 // ============================================================
 
 void loop()
-{    static unsigned long lastRPMUpdate = 0;
+{
+    static unsigned long lastRPMUpdate = 0;
 
     if (millis() - lastRPMUpdate >= 50) {
-
         lastRPMUpdate = millis();
 
-        float rpmLeft = encoder.getLeftRPM();
-        float rpmRight = encoder.getRightRPM();
+        float rpmL = encoder.getLeftRPM();
+        float rpmR = encoder.getRightRPM();
 
         portENTER_CRITICAL(&dataMux);
-
-        global_rpm_left = rpmLeft;
-        global_rpm_right = rpmRight;
-
+        global_rpm_left = rpmL;
+        global_rpm_right = rpmR;
         portEXIT_CRITICAL(&dataMux);
     }
 
-    // --------------------------------------------------------
-    // UDP RECEIVER
-    // --------------------------------------------------------
-
-    int packetSize = udp.parsePacket();
-
-    if (packetSize > 0) {
-
-        int len = udp.read(
-            packet,
-            sizeof(packet) - 1
-        );
+    if (udpReady && udp.parsePacket() > 0) {
+        char packet[64];
+        int len = udp.read(packet, sizeof(packet) - 1);
 
         if (len > 0) {
-
             packet[len] = '\0';
-
-            Serial.print("Received = ");
-            Serial.println(packet);
-
             command.processCommand(packet);
         }
     }
 
-    // --------------------------------------------------------
-    // SERIAL COMMAND
-    // --------------------------------------------------------
-
     if (Serial.available()) {
-
-        String cmd = Serial.readStringUntil('\n');
-
-        command.processCommand(cmd);
+        command.processCommand(Serial.readStringUntil('\n'));
     }
-
-    // --------------------------------------------------------
-    // TEST ENCODER
-    // --------------------------------------------------------
-    // static unsigned long lastEncoderPrint = 0;
-
-    // if (millis() - lastEncoderPrint >= 100) {
-
-    //     lastEncoderPrint = millis();
-
-    //     Serial.print("Right: ");
-    //     Serial.print(encoder.getRightCount());
-
-    //     Serial.print(" | Left: ");
-    //     Serial.println(encoder.getLeftCount());
-    // }
-
 }

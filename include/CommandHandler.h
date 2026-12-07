@@ -1,4 +1,4 @@
-
+// CommandHandler.h
 #ifndef COMMAND_HANDLER_H
 #define COMMAND_HANDLER_H
 
@@ -7,16 +7,14 @@
 
 class CommandHandler {
 public:
-    CommandHandler(MotorController &motorController);
+    explicit CommandHandler(MotorController &motorController);
+
     void processCommand(String cmd);
-    bool isImuEchoEnabled() const {
-        return imuEchoEnabled;
-    }
 
 private:
     MotorController &motor;
+
     void printHelp();
-    volatile bool imuEchoEnabled = false;
 };
 
 #endif

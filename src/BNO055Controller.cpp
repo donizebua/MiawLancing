@@ -1,4 +1,4 @@
-
+// BNO055Controller.cpp
 #include "BNO055Controller.h"
 
 BNO055Controller::BNO055Controller()
@@ -16,10 +16,10 @@ bool BNO055Controller::begin()
     }
 
     bno.setExtCrystalUse(true);
-
     return true;
 }
 
+// Baca pitch (derajat) langsung dari register. Penjadwalan dilakukan oleh task.
 bool BNO055Controller::readPitch(float &pitchValue)
 {
     Wire.beginTransmission(BNO055_ADDR);
@@ -36,41 +36,6 @@ bool BNO055Controller::readPitch(float &pitchValue)
     uint8_t lsb = Wire.read();
     uint8_t msb = Wire.read();
 
-    int16_t raw = (int16_t)((msb << 8) | lsb);
-
-    pitchValue = raw / 16.0f;
-
+    pitchValue = (int16_t)((msb << 8) | lsb) / 16.0f;
     return true;
-}
-
-bool BNO055Controller::update()
-{
-    uint32_t now = micros();
-
-    if ((uint32_t)(now - lastBNORead) >= BNO055_INTERVAL_US) {
-
-        interval = now - lastBNORead;
-
-        float newPitch;
-
-        if (readPitch(newPitch)) {
-            pitch = newPitch;
-        }
-
-        lastBNORead = now;
-
-        return true;
-    }
-
-    return false;
-}
-
-float BNO055Controller::getPitch() const
-{
-    return pitch;
-}
-
-uint32_t BNO055Controller::getInterval() const
-{
-    return interval;
 }
