@@ -67,6 +67,19 @@ static void drawPageLqr(Adafruit_SSD1306& d, const DisplayData& s)
     d.print(" Nm");
 }
 
+static void drawPageSub(Adafruit_SSD1306& d, const DisplayData& s)
+{
+    d.setCursor(0, 0);
+    d.print("current: ");
+    d.print(s.current, 1);
+    d.print(" mA");
+
+    // d.setCursor(0, 12);
+    // d.print("v:");
+    // d.print(s.velocity, 4);
+    // d.print(" m/s");
+}
+
 // ============================================================
 // TABEL HALAMAN
 // Halaman baru: tulis fungsi drawPageXxx di atas, lalu tambahkan di sini.
@@ -75,6 +88,7 @@ static void drawPageLqr(Adafruit_SSD1306& d, const DisplayData& s)
 static const PageFn PAGES[] = {
     drawPageMain,
     drawPageLqr,
+    drawPageSub,
     // drawPageXxx,
 };
 

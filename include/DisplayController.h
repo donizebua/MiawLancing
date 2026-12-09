@@ -24,6 +24,7 @@ struct DisplayData {
     int pwmRight = 0;
     float rpmLeft = 0.0f;
     float rpmRight = 0.0f;
+    float current = 0.0f;
 
     char ip[16] = "";
 };

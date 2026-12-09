@@ -4,6 +4,7 @@
 #include <WiFiUdp.h>
 #include <Wire.h>
 #include <cstring>
+#include <Adafruit_INA219.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -18,26 +19,6 @@
 // ============================================================
 // KONFIGURASI
 // ============================================================
-
-#define ENCODER_A_RIGHT 33
-#define ENCODER_B_RIGHT 32
-#define ENCODER_A_LEFT  34
-#define ENCODER_B_LEFT  35
-
-// constexpr float K[4] = {
-//     -0.11180999771559f,
-//     -0.126618745203101f,
-//     -0.651226906928065f,
-//     -0.0451212280359275f
-// };
-
-// constexpr float K[4] = {
-//     -0.113861670650f,
-//     -0.115143521690f,
-//     -0.558160996170f,
-//     -0.041824150553f
-// };
-
 constexpr float K[4] = {
     -0.019276937318f,
     -0.032722244222f,
@@ -45,17 +26,21 @@ constexpr float K[4] = {
     -0.025484799935f
 };
 
-
 constexpr float WHEEL_RADIUS    = 0.03325f;
 constexpr float COUNTS_PER_REV  = 1655.0f;
-constexpr float TORQUE_NOMINAL  = 0.0431492f;
-constexpr float CONTROL_DT      = 0.01f;
+constexpr float TORQUE_NOMINAL  = 0.0431492f * 3.0f;
+constexpr float CONTROL_DT      = 0.01f; // 10ms
 constexpr float MAX_TILT_RAD    = 30.0f * DEG_TO_RAD;   // batas jatuh
+
+constexpr float SHUNT_RESISTANCE = 0.1f; // Ohm
 
 // Isi sesuai jaringan Anda (jangan commit ke repo publik)
 const char* WIFI_SSID     = "Al-Fatih";
 const char* WIFI_PASSWORD = "Al-Fatih";
 const unsigned int UDP_PORT = 4210;
+
+const char* PC_IP = "10.132.133.140";
+const unsigned int PC_UDP_PORT = 4211;
 
 // ============================================================
 // OBJEK
@@ -65,16 +50,18 @@ MotorController   motor;
 BNO055Controller  bnoController;
 CommandHandler    command(motor);
 DisplayController displayController;
-MotorEncoder      encoder(ENCODER_A_RIGHT, ENCODER_B_RIGHT,
-                          ENCODER_A_LEFT,  ENCODER_B_LEFT);
+MotorEncoder      encoder;
 WiFiUDP           udp;
 bool              udpReady = false;
+
+Adafruit_INA219 ina219;
+bool inaReady = false;
 
 // ============================================================
 // SHARED DATA
 // ============================================================
 
-volatile bool  balancingEnabled = true;   // diubah lewat perintah ON/OFF
+volatile bool  controlEnabled = true;   // diubah lewat perintah ON/OFF
 volatile bool  global_pitch_ready = false;
 volatile float global_pitch = 0.0f;
 volatile float global_rpm_left = 0.0f;
@@ -85,6 +72,8 @@ volatile float global_x = 0.0f;
 volatile float global_v = 0.0f;
 volatile float global_pitch_rate = 0.0f;
 volatile float global_u = 0.0f;
+
+volatile float global_current = 0.0f;
 
 portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
 SemaphoreHandle_t i2cMutex;   // BNO055 dan OLED berbagi bus I2C
@@ -122,6 +111,43 @@ void publishLqrState(float x, float v, float pitchRate, float u)
     global_pitch_rate = pitchRate;
     global_u = u;
     portEXIT_CRITICAL(&dataMux);
+}
+
+void sendTelemetry()
+{
+    static unsigned long lastTelemetry = 0;
+
+    if (millis() - lastTelemetry < 100) return;
+    lastTelemetry = millis();
+
+    float x, x_dot, theta, theta_dot, u, pitch, current;
+
+    portENTER_CRITICAL(&dataMux);
+    pitch      = global_pitch;
+    x          = global_x;
+    x_dot      = global_v;
+    theta_dot  = global_pitch_rate;
+    u          = global_u;
+    current    = global_current;
+    portEXIT_CRITICAL(&dataMux);
+
+    pitch = wrapAngle180(pitch - 180.0f);
+
+    theta = pitch * DEG_TO_RAD;
+
+    int pwm_r = motor.getRightPWM();
+    int pwm_l = motor.getLeftPWM();
+
+    char packet[128];
+
+    snprintf(packet, sizeof(packet),
+        "%.5f,%.3f,%d,%d,%.5f,%.5f,%.5f,%.5f,%.5f",
+        u, pitch, pwm_r, pwm_l, x, x_dot, theta, theta_dot, current
+    );
+
+    udp.beginPacket(PC_IP, PC_UDP_PORT);
+    udp.write((uint8_t*)packet, strlen(packet));
+    udp.endPacket();
 }
 
 // ============================================================
@@ -172,6 +198,7 @@ void taskDisplay(void *parameter)
         data.u         = global_u;
         data.rpmLeft   = global_rpm_left;
         data.rpmRight  = global_rpm_right;
+        data.current   = global_current;
         strncpy(data.ip, global_ip, sizeof(data.ip) - 1);
         data.ip[sizeof(data.ip) - 1] = '\0';
         portEXIT_CRITICAL(&dataMux);
@@ -202,29 +229,24 @@ void taskLQR(void *parameter)
     TickType_t lastWake = xTaskGetTickCount();
 
     bool  initialized = false;
-    bool  motorActive = false;
     float positionOffset = 0.0f;
     float previousPosition = 0.0f;
     float previousPitch = 0.0f;
+    float pitchDeg = 0.0f;
+    bool pitchReady = false;
 
     while (true) {
 
         vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(10));
 
         // Balancing dimatikan: lepas kendali motor (agar tes L/R bisa jalan)
-        if (!balancingEnabled) {
-            if (motorActive) {
+        if (!controlEnabled) {
+            if(initialized){
                 motor.setWalkSigned(0);
-                motorActive = false;
+                initialized = false;
             }
-            initialized = false;
             continue;
         }
-        motorActive = true;
-
-        // Tunggu pembacaan IMU pertama
-        float pitchDeg;
-        bool pitchReady;
 
         portENTER_CRITICAL(&dataMux);
         pitchDeg = global_pitch;
@@ -272,10 +294,68 @@ void taskLQR(void *parameter)
 
         motor.setWalkSigned(torqueToPWM(u));
 
+
+
         publishLqrState(position, velocity, pitchRate, u);
 
         previousPosition = position;
         previousPitch = pitch;
+    }
+}
+
+
+// ============================================================
+// TASK INA219 | Core 0 | 20 Hz
+// ============================================================
+
+void taskINA219(void *parameter)
+{
+    TickType_t lastWake = xTaskGetTickCount();
+    float maCurrent = 0.0f;
+    constexpr float alpha = 0.3f;
+    float movAvr[3];
+    float emaCurrent = 0.0f;
+    int arr_length = (sizeof(movAvr)/sizeof(movAvr[0]));
+    for(int i = 0; i < arr_length; i++){
+        movAvr[i] = 0.0f;
+    }
+
+    while (true) {
+
+        if (inaReady &&
+            xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
+
+            // Baca tegangan pada shunt
+            float shuntVoltage = ina219.getShuntVoltage_mV();
+
+            // Hitung arus (milliAmpere)
+            float current = shuntVoltage /
+                            SHUNT_RESISTANCE;
+
+            emaCurrent = alpha * current + (1.0f - alpha) * emaCurrent;
+            
+            for(int i = 0; i<arr_length - 1; i++){
+                movAvr[i] = movAvr[i+1];
+            }
+
+            movAvr[arr_length - 1] = emaCurrent;
+            
+            float sum = 0;
+
+            for(int i = 0; i < arr_length; i++){
+                sum += movAvr[i];
+            }
+
+            maCurrent = sum/arr_length;
+
+            xSemaphoreGive(i2cMutex);
+
+            portENTER_CRITICAL(&dataMux);
+            global_current = maCurrent;
+            portEXIT_CRITICAL(&dataMux);
+        }
+
+        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(10));
     }
 }
 
@@ -310,6 +390,18 @@ void setup()
     }
     showStatus("BNO055 READY");
 
+    // INA219
+    if (xSemaphoreTake(i2cMutex, portMAX_DELAY) == pdTRUE) {
+        inaReady = ina219.begin();
+        xSemaphoreGive(i2cMutex);
+    }
+
+    if (inaReady) {
+        showStatus("INA219 READY");
+    } else {
+        showStatus("INA219 ERROR");
+    }
+
     // WiFi + UDP (timeout 10 detik; robot tetap bisa seimbang tanpa WiFi)
     showStatus("WIFI CONNECTING");
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
@@ -331,6 +423,7 @@ void setup()
     xTaskCreatePinnedToCore(taskBNO055, "BNO055", 4096, NULL, 3, NULL, 0);
     xTaskCreatePinnedToCore(taskDisplay, "Display", 4096, NULL, 1, NULL, 0);
     xTaskCreatePinnedToCore(taskLQR, "LQR", 4096, NULL, 4, NULL, 1);
+    xTaskCreatePinnedToCore( taskINA219, "INA219", 4096, NULL, 2, NULL, 0);
 
     Serial.println("TWABR Ready! Type HELP for commands.");
 }
@@ -342,6 +435,8 @@ void setup()
 void loop()
 {
     static unsigned long lastRPMUpdate = 0;
+
+    sendTelemetry();
 
     if (millis() - lastRPMUpdate >= 50) {
         lastRPMUpdate = millis();

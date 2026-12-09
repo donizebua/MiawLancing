@@ -5,10 +5,14 @@
 
 #include <Arduino.h>
 
+#define ENCODER_A_RIGHT 33
+#define ENCODER_B_RIGHT 32
+#define ENCODER_A_LEFT  34
+#define ENCODER_B_LEFT  35
+
 class MotorEncoder {
 public:
-    MotorEncoder(uint8_t A_r, uint8_t B_r,
-                 uint8_t A_l, uint8_t B_l);
+    MotorEncoder();
 
     void begin();
 
@@ -18,8 +22,6 @@ public:
     float getLeftRPM();
 
 private:
-    uint8_t A_r, B_r;
-    uint8_t A_l, B_l;
 
     volatile long rightCount = 0;
     volatile long leftCount = 0;

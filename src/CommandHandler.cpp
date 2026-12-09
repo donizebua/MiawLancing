@@ -4,7 +4,7 @@
 extern DisplayController displayController;
 
 // Didefinisikan di twabr.cpp
-extern volatile bool balancingEnabled;
+extern volatile bool controlEnabled;
 
 CommandHandler::CommandHandler(MotorController &motorController)
     : motor(motorController)
@@ -35,13 +35,13 @@ void CommandHandler::processCommand(String cmd)
     }
 
     if (cmd == "ON") {
-        balancingEnabled = true;
+        controlEnabled = true;
         Serial.println("Balancing ON");
         return;
     }
 
     if (cmd == "OFF") {
-        balancingEnabled = false;   // task LQR yang mematikan motor
+        controlEnabled = false;   // task LQR yang mematikan motor
         Serial.println("Balancing OFF");
         return;
     }
@@ -69,7 +69,7 @@ void CommandHandler::processCommand(String cmd)
 
     if (cmd.length() >= 2 && (cmd[0] == 'L' || cmd[0] == 'R')) {
 
-        if (balancingEnabled) {
+        if (controlEnabled) {
             Serial.println("Ditolak: kirim OFF dulu");
             return;
         }

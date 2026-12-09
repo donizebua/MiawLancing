@@ -32,7 +32,8 @@ void MotorController::setMotor(MotorType motor, int speed)
 // Kompensasi motor kanan terhadap motor kiri
 int MotorController::calculateRightPWM(int a)
 {
-    return constrain((int)roundf(0.8654f * a + 8.066f), 0, 255);
+    // return constrain((int)roundf(0.8654f * a + 8.066f), 0, 255);
+    return a;
 }
 
 // pwm bertanda: dipakai oleh LQR. |pwm| <= 100 dianggap deadzone.

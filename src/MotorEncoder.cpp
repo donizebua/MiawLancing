@@ -38,8 +38,7 @@ float calcRPM(RpmState &s, long count)
 
 } // namespace
 
-MotorEncoder::MotorEncoder(uint8_t A_r, uint8_t B_r, uint8_t A_l, uint8_t B_l)
-    : A_r(A_r), B_r(B_r), A_l(A_l), B_l(B_l)
+MotorEncoder::MotorEncoder()
 {
 }
 
@@ -47,21 +46,21 @@ void MotorEncoder::begin()
 {
     instance = this;
 
-    pinMode(A_r, INPUT_PULLUP);
-    pinMode(B_r, INPUT_PULLUP);
+    pinMode(ENCODER_A_RIGHT, INPUT_PULLUP);
+    pinMode(ENCODER_B_RIGHT, INPUT_PULLUP);
 
     // GPIO 34 dan 35 tidak punya internal pull-up
-    pinMode(A_l, INPUT);
-    pinMode(B_l, INPUT);
+    pinMode(ENCODER_A_LEFT, INPUT);
+    pinMode(ENCODER_B_LEFT, INPUT);
 
-    attachInterrupt(digitalPinToInterrupt(A_r), rightEncoderISR, CHANGE);
-    attachInterrupt(digitalPinToInterrupt(A_l), leftEncoderISR, CHANGE);
+    attachInterrupt(digitalPinToInterrupt(ENCODER_A_RIGHT), rightEncoderISR, CHANGE);
+    attachInterrupt(digitalPinToInterrupt(ENCODER_A_LEFT), leftEncoderISR, CHANGE);
 }
 
 void IRAM_ATTR MotorEncoder::rightEncoderISR()
 {
     MotorEncoder* o = instance;
-    int step = (digitalRead(o->A_r) == digitalRead(o->B_r)) ? 1 : -1;
+    int step = (digitalRead(ENCODER_A_RIGHT) == digitalRead(ENCODER_B_RIGHT)) ? 1 : -1;
 
     portENTER_CRITICAL_ISR(&o->encoderMux);
     o->rightCount += step;
@@ -71,7 +70,7 @@ void IRAM_ATTR MotorEncoder::rightEncoderISR()
 void IRAM_ATTR MotorEncoder::leftEncoderISR()
 {
     MotorEncoder* o = instance;
-    int step = (digitalRead(o->A_l) == digitalRead(o->B_l)) ? 1 : -1;
+    int step = (digitalRead(ENCODER_A_LEFT) == digitalRead(ENCODER_B_LEFT)) ? 1 : -1;
 
     portENTER_CRITICAL_ISR(&o->encoderMux);
     o->leftCount += step;
