@@ -15,6 +15,7 @@
 #include "CommandHandler.h"
 #include "DisplayController.h"
 #include "MotorEncoder.h"
+#include "CurrentController.h"
 
 // ============================================================
 // KONFIGURASI
@@ -34,6 +35,8 @@ constexpr float MAX_TILT_RAD    = 30.0f * DEG_TO_RAD;   // batas jatuh
 
 constexpr float SHUNT_RESISTANCE = 0.1f; // Ohm
 
+constexpr float MOTOR_KT = 0.10896f;
+
 // Isi sesuai jaringan Anda (jangan commit ke repo publik)
 const char* WIFI_SSID     = "Al-Fatih";
 const char* WIFI_PASSWORD = "Al-Fatih";
@@ -46,6 +49,7 @@ const unsigned int PC_UDP_PORT = 4211;
 // OBJEK
 // ============================================================
 
+CurrentController currentController(0.0f, 0.0f);
 MotorController   motor;
 BNO055Controller  bnoController;
 CommandHandler    command(motor);
@@ -81,6 +85,13 @@ SemaphoreHandle_t i2cMutex;   // BNO055 dan OLED berbagi bus I2C
 // ============================================================
 // HELPER
 // ============================================================
+
+void publishTorque(float u)
+{
+    portENTER_CRITICAL(&dataMux);
+    global_u = u;
+    portEXIT_CRITICAL(&dataMux);
+}
 
 float wrapAngle180(float angle)
 {
@@ -242,7 +253,8 @@ void taskLQR(void *parameter)
         // Balancing dimatikan: lepas kendali motor (agar tes L/R bisa jalan)
         if (!controlEnabled) {
             if(initialized){
-                motor.setWalkSigned(0);
+                // motor.setWalkSigned(0);
+                publishTorque(0.0f);
                 initialized = false;
             }
             continue;
@@ -254,7 +266,8 @@ void taskLQR(void *parameter)
         portEXIT_CRITICAL(&dataMux);
 
         if (!pitchReady) {
-            motor.setWalkSigned(0);
+            // motor.setWalkSigned(0);
+            publishTorque(0.0f);
             continue;
         }
 
@@ -263,7 +276,8 @@ void taskLQR(void *parameter)
 
         // Robot jatuh: matikan motor, mulai ulang saat sudah tegak
         if (fabsf(pitch) > MAX_TILT_RAD) {
-            motor.setWalkSigned(0);
+            // motor.setWalkSigned(0);
+            publishTorque(0.0f);
             initialized = false;
             continue;
         }
@@ -274,7 +288,8 @@ void taskLQR(void *parameter)
             previousPosition = 0.0f;
             previousPitch = pitch;
             initialized = true;
-            motor.setWalkSigned(0);
+            // motor.setWalkSigned(0);
+            publishTorque(0.0f);
             continue;
         }
 
@@ -292,9 +307,7 @@ void taskLQR(void *parameter)
                   + K[2] * pitch
                   + K[3] * pitchRate);
 
-        motor.setWalkSigned(torqueToPWM(u));
-
-
+        // motor.setWalkSigned(torqueToPWM(u));
 
         publishLqrState(position, velocity, pitchRate, u);
 
@@ -329,8 +342,7 @@ void taskINA219(void *parameter)
             float shuntVoltage = ina219.getShuntVoltage_mV();
 
             // Hitung arus (milliAmpere)
-            float current = shuntVoltage /
-                            SHUNT_RESISTANCE;
+            float current = shuntVoltage / (1000.0f*SHUNT_RESISTANCE);
 
             emaCurrent = alpha * current + (1.0f - alpha) * emaCurrent;
             
@@ -358,6 +370,58 @@ void taskINA219(void *parameter)
         vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(10));
     }
 }
+
+
+void taskCurrentControl(void *parameter)
+{
+    TickType_t lastWake = xTaskGetTickCount();
+
+    while (true) {
+
+        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(10));
+
+        float u;
+        float current;
+
+        // Ambil data terbaru secara aman
+        portENTER_CRITICAL(&dataMux);
+        u = global_u;
+        current = global_current;
+        portEXIT_CRITICAL(&dataMux);
+
+        // Balancing dinonaktifkan
+        if (!controlEnabled) {
+            currentController.reset();
+            motor.setWalkSigned(0);
+            continue;
+        }
+
+        // Referensi arus masing-masing motor
+        float currentReference =
+            fabsf(u) / (2.0f * MOTOR_KT);
+
+        // Hitung output PI
+        int pwm = currentController.update(
+            currentReference,
+            current,
+            CONTROL_DT
+        );
+
+        // Tentukan arah motor dari tanda torsi LQR
+        int signedPWM = 0;
+
+        if (u > 0.0f) {
+            signedPWM = pwm;
+        }
+        else if (u < 0.0f) {
+            signedPWM = -pwm;
+        }
+
+        // Kirim PWM ke kedua motor
+        motor.setWalkSigned(signedPWM);
+    }
+}
+
 
 // ============================================================
 // SETUP
@@ -423,7 +487,8 @@ void setup()
     xTaskCreatePinnedToCore(taskBNO055, "BNO055", 4096, NULL, 3, NULL, 0);
     xTaskCreatePinnedToCore(taskDisplay, "Display", 4096, NULL, 1, NULL, 0);
     xTaskCreatePinnedToCore(taskLQR, "LQR", 4096, NULL, 4, NULL, 1);
-    xTaskCreatePinnedToCore( taskINA219, "INA219", 4096, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(taskINA219, "INA219", 4096, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(taskCurrentControl, "CurrentControl", 4096, NULL, 3, NULL, 1);
 
     Serial.println("TWABR Ready! Type HELP for commands.");
 }
