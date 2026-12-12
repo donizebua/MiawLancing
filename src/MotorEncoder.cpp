@@ -5,7 +5,7 @@ MotorEncoder* MotorEncoder::instance = nullptr;
 
 namespace {
 
-constexpr float ENC_COUNTS_PER_REV = 1655.0f;
+constexpr float ENC_COUNTS_PER_REV = 450.0f;
 
 struct RpmState {
     long lastCount = 0;

@@ -21,17 +21,17 @@
 // KONFIGURASI
 // ============================================================
 constexpr float K[4] = {
-    -0.019276937318f,
-    -0.032722244222f,
-    -0.360385664434f,
-    -0.025484799935f
+    -0.0773f,
+    -0.0915f,
+    -0.5755f,
+    -0.0456f
 };
 
 constexpr float WHEEL_RADIUS    = 0.03325f;
-constexpr float COUNTS_PER_REV  = 1655.0f;
+constexpr float COUNTS_PER_REV  = 450.0f;
 constexpr float TORQUE_NOMINAL  = 0.0431492f * 3.0f;
 constexpr float CONTROL_DT      = 0.01f; // 10ms
-constexpr float MAX_TILT_RAD    = 30.0f * DEG_TO_RAD;   // batas jatuh
+constexpr float MAX_TILT_RAD    = 50.0f * DEG_TO_RAD;   // batas jatuh
 
 constexpr float SHUNT_RESISTANCE = 0.1f; // Ohm
 
@@ -100,10 +100,35 @@ float wrapAngle180(float angle)
     return angle;
 }
 
-int torqueToPWM(float torque)
-{
-    return (int)constrain((torque / TORQUE_NOMINAL) * 255.0f, -255.0f, 255.0f);
-}
+
+
+    int torqueToPWM(float u)
+    {
+        constexpr float U_MAX = 0.2f;
+
+        constexpr float PWM_MIN = 138.0f;
+        constexpr float PWM_MAX = 255.0f;
+
+        // Semakin besar, semakin landai di awal.
+        constexpr float EXPONENT = 3.0f;
+
+        float magnitude = fabsf(u);
+
+        if (magnitude < 1e-6f) {
+            return 0;
+        }
+
+        float x = constrain(magnitude / U_MAX, 0.0f, 1.0f);
+
+        float pwm = PWM_MIN +
+            powf(x, EXPONENT) * (PWM_MAX - PWM_MIN);
+
+        int signedPWM = (u > 0.0f) ? (int)pwm : -(int)pwm;
+
+        return constrain(signedPWM, -255, 255);
+    }
+
+
 
 void showStatus(const char* msg)
 {
@@ -253,7 +278,7 @@ void taskLQR(void *parameter)
         // Balancing dimatikan: lepas kendali motor (agar tes L/R bisa jalan)
         if (!controlEnabled) {
             if(initialized){
-                // motor.setWalkSigned(0);
+                motor.setWalkSigned(0);
                 publishTorque(0.0f);
                 initialized = false;
             }
@@ -266,17 +291,20 @@ void taskLQR(void *parameter)
         portEXIT_CRITICAL(&dataMux);
 
         if (!pitchReady) {
-            // motor.setWalkSigned(0);
+            motor.setWalkSigned(0);
             publishTorque(0.0f);
             continue;
         }
 
-        float pitch = wrapAngle180(pitchDeg - 180.0f) * DEG_TO_RAD;
+        constexpr float PITCH_OFFSET_DEG = -1.5f;
+        float pitch = wrapAngle180(
+            pitchDeg - 180.0f + PITCH_OFFSET_DEG
+        ) * DEG_TO_RAD;
         float count = (float)encoder.getRightCount();
 
         // Robot jatuh: matikan motor, mulai ulang saat sudah tegak
         if (fabsf(pitch) > MAX_TILT_RAD) {
-            // motor.setWalkSigned(0);
+            motor.setWalkSigned(0);
             publishTorque(0.0f);
             initialized = false;
             continue;
@@ -288,7 +316,7 @@ void taskLQR(void *parameter)
             previousPosition = 0.0f;
             previousPitch = pitch;
             initialized = true;
-            // motor.setWalkSigned(0);
+            motor.setWalkSigned(0);
             publishTorque(0.0f);
             continue;
         }
@@ -306,6 +334,10 @@ void taskLQR(void *parameter)
                   + K[1] * velocity
                   + K[2] * pitch
                   + K[3] * pitchRate);
+
+        int pwm = torqueToPWM(u);
+
+        motor.setWalkSigned(pwm);
 
         // motor.setWalkSigned(torqueToPWM(u));
 
@@ -488,7 +520,7 @@ void setup()
     xTaskCreatePinnedToCore(taskDisplay, "Display", 4096, NULL, 1, NULL, 0);
     xTaskCreatePinnedToCore(taskLQR, "LQR", 4096, NULL, 4, NULL, 1);
     xTaskCreatePinnedToCore(taskINA219, "INA219", 4096, NULL, 2, NULL, 0);
-    xTaskCreatePinnedToCore(taskCurrentControl, "CurrentControl", 4096, NULL, 3, NULL, 1);
+    // xTaskCreatePinnedToCore(taskCurrentControl, "CurrentControl", 4096, NULL, 3, NULL, 1);
 
     Serial.println("TWABR Ready! Type HELP for commands.");
 }
